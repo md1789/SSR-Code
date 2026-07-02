@@ -1,0 +1,21 @@
+experiment: json_repair_pilot
+
+dataset:
+  source: embedded
+  sample_size: 20
+  random_seed: 42
+  task_ids: []
+
+model:
+  provider: mock
+  model: mock-deterministic
+  api_key_env: OPENAI_API_KEY
+  base_url_env: OPENAI_BASE_URL
+  temperature: 0
+  cache_dir: .cache/model
+  retries: 3
+  max_tokens_initial_config: 1200
+  max_tokens_repair: 1200
+  max_tokens_ssr_analysis: 900
+
+output_dir: outputs/json_repair_pilot

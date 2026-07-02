@@ -1,0 +1,39 @@
+run_name: smoke_mock
+seed: 7
+output_dir: outputs
+max_instances: 2
+sample_instances: null
+method: ssr_plan
+
+dataset:
+  source: mock
+  split: test
+  include_hints: true
+  repo_cache_dir: .cache/repos
+
+model:
+  provider: mock
+  model: mock-deterministic
+  temperature: 0.0
+  max_tokens: 4096
+  cache_dir: .cache/model
+  retries: 2
+
+retrieval:
+  max_files: 8
+  max_snippet_chars: 2500
+
+ssr:
+  k_iterations: 1
+  m_resolves: 3
+  confidence_mode: heuristic
+  confidence_threshold: 0.62
+  include_patch_in_resolve_context: false
+  compare_both_patches: true
+  refine_all_low_confidence: false
+  random_seed: 7
+
+execution:
+  mode: local
+  timeout_seconds: 60
+  allow_network: false

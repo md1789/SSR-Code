@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Environments and secrets
+.venv/
+venv/
+env/
+.env
+*.env
+!.env.example
+
+# Local caches and generated experiment artifacts
+.cache/
+outputs/
+tmp_feedbackeval_checkout/
+tmp_*.py
+*.sqlite
+*.db
+
+# Repo-local generated artifacts
+swe_ssr_agent/.cache/
+swe_ssr_agent/.pytest_cache/
+swe_ssr_agent/.venv/
+swe_ssr_agent/outputs/
+swe_ssr_agent/tmp_feedbackeval_checkout/
+swe_ssr_agent/tmp_*.py
+
+# Large optional third-party benchmark checkout.
+swe_ssr_agent/data/FeedbackEval/
+swe_ssr_agent/data/FeedbackEval/results/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

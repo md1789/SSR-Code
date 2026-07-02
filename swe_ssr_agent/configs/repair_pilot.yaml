@@ -1,0 +1,69 @@
+experiment: repair_pilot
+
+dataset:
+  name: quixbugs-python
+  source: quixbugs_python
+  split: test
+  sample_size: 5
+  random_seed: 42
+  repo_filter: jkoppel/QuixBugs
+  local_jsonl: null
+  include_hints: false
+  repo_cache_dir: .cache/repos
+  hf_cache_dir: .cache/huggingface
+
+repo:
+  use_existing_checkout_logic: true
+  context_budget_tokens: 6000
+  retrieval_top_k: 4
+
+environment:
+  type: local_repo_test_runner
+  forbid_simulated_observations: true
+  repo_dependency_check: true
+  max_preflight_candidates: 20
+
+execution:
+  use_existing_swebench_runner: false
+  mode: local
+  require_real_patch_execution: true
+  require_real_test_execution: true
+  fresh_checkout_per_patch: true
+  timeout_seconds: 30
+  run_fail_to_pass: true
+  run_pass_to_pass: false
+  docker_required: false
+  local_setup_command: null
+  local_setup_timeout_seconds: null
+
+repair:
+  max_repair_attempts: 1
+  skip_if_initial_resolved: true
+  patch_mode: full_patch_against_base
+  target_repair_needed: true
+  file_replacement_fallback: true
+
+ssr:
+  enabled: true
+  max_steps: 3
+  num_resolves: 1
+  llm_confidence: false
+  refine_once: true
+  include_environment_observation: true
+  include_initial_patch: true
+
+model:
+  provider: openai_compatible
+  model: ${OPENAI_MODEL}
+  api_key_env: OPENAI_API_KEY
+  base_url_env: OPENAI_BASE_URL
+  temperature: 0
+  cache_dir: .cache/model
+  retries: 3
+  max_tokens_initial_patch: 3000
+  max_tokens_repair: 3000
+  max_tokens_resolve: 800
+  max_tokens_confidence: 800
+  max_tokens_ssr_refinement: 3000
+
+output_dir: outputs/repair_pilot

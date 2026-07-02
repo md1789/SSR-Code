@@ -1,0 +1,43 @@
+run_name: swebench_lite_ssr_plan
+seed: 13
+output_dir: outputs
+max_instances: null
+sample_instances: null
+method: ssr_plan
+
+dataset:
+  source: swebench_lite
+  name: princeton-nlp/SWE-bench_Lite
+  split: test
+  include_hints: false
+  repo_cache_dir: .cache/repos
+  hf_cache_dir: .cache/huggingface
+
+model:
+  provider: openai_compatible
+  model: ${OPENAI_MODEL}
+  api_key_env: OPENAI_API_KEY
+  base_url_env: OPENAI_BASE_URL
+  temperature: 0.0
+  max_tokens: 4096
+  cache_dir: .cache/model
+  retries: 4
+
+retrieval:
+  max_files: 12
+  max_snippet_chars: 4000
+
+ssr:
+  k_iterations: 1
+  m_resolves: 3
+  confidence_mode: llm
+  confidence_threshold: 0.62
+  include_patch_in_resolve_context: false
+  compare_both_patches: true
+  refine_all_low_confidence: false
+  random_seed: 13
+
+execution:
+  mode: docker
+  timeout_seconds: 900
+  allow_network: false
