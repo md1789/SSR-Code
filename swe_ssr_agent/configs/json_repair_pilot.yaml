@@ -2,7 +2,7 @@ experiment: json_repair_pilot
 
 dataset:
   source: embedded
-  sample_size: 20
+  sample_size: 500
   random_seed: 42
   task_ids: []
 

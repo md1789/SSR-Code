@@ -122,7 +122,7 @@ This 5-sample pilot is intended only to validate whether the SSR loop can be int
 
 ## JSON Config Repair Pilot
 
-The JSON repair pilot is a smaller controlled benchmark for fast SSR validation without Docker or repository checkouts.
+The JSON repair pilot is a 500-task controlled benchmark for fast SSR validation without Docker or repository checkouts.
 
 Each task asks the model to produce a JSON policy/config. A deterministic local validator checks visible schema requirements and hidden constraints, then returns structured feedback. If the initial config fails, the runner compares:
 

@@ -5,6 +5,7 @@ import pytest
 from swe_ssr_agent.json_repair_pilot import (
     INVALID_JSON,
     JSONRepairDatasetConfig,
+    aggregate_json_repair_runs,
     compute_json_repair_metrics,
     load_embedded_json_repair_tasks,
     load_json_repair_pilot_config,
@@ -15,16 +16,25 @@ from swe_ssr_agent.json_repair_pilot import (
 )
 
 
-def test_embedded_dataset_has_twenty_declarative_tasks():
+def test_embedded_dataset_has_five_hundred_declarative_tasks():
     tasks = load_embedded_json_repair_tasks()
 
-    assert len(tasks) == 20
+    assert len(tasks) == 500
+    assert len({task.task_id for task in tasks}) == 500
     for task in tasks:
         assert task.task_id
         assert task.visible_requirements
         assert task.hidden_constraints
         assert task.schema["fields"]
         assert task.validation_rules
+        assert task.mock.get("valid")
+        valid_feedback = validate_json_config(task, parse_json_config(json.dumps(task.mock["valid"])))
+        assert valid_feedback["passed"] is True, task.task_id
+        if task.mock.get("initial_invalid_json"):
+            continue
+        assert task.mock.get("initial")
+        initial_feedback = validate_json_config(task, parse_json_config(json.dumps(task.mock["initial"])))
+        assert initial_feedback["passed"] is False, task.task_id
 
 
 def test_validator_returns_structured_hidden_feedback():
@@ -150,7 +160,7 @@ def test_default_json_repair_config_is_mock_and_local():
 
     assert config.experiment == "json_repair_pilot"
     assert config.dataset.source == "embedded"
-    assert config.dataset.sample_size == 20
+    assert config.dataset.sample_size == 500
     assert config.model.provider == "mock"
     assert config.output_dir == "outputs/json_repair_pilot"
 
@@ -196,6 +206,26 @@ output_dir: {tmp_path.as_posix()}/json_repair_pilot
     assert (artifact_dir / "ssr_feedback.json").exists()
 
 
+def test_json_repair_aggregate_reports_paired_stats(tmp_path):
+    run1 = tmp_path / "run1"
+    run2 = tmp_path / "run2"
+    run1.mkdir()
+    run2.mkdir()
+    _write_results(run1 / "results.jsonl", [_result("a", False, False, True, "ssr_win")])
+    _write_results(run2 / "results.jsonl", [_result("b", False, True, False, "ssr_loss")])
+
+    metrics = aggregate_json_repair_runs([run1, run2 / "results.jsonl"])
+
+    assert metrics["run_count"] == 2
+    assert metrics["repair_observation_count"] == 2
+    assert metrics["ssr_win_count"] == 1
+    assert metrics["ssr_loss_count"] == 1
+    assert metrics["paired_delta"] == pytest.approx(0.0)
+    assert metrics["exact_binomial_pvalue_two_sided"] == pytest.approx(1.0)
+    assert metrics["statistically_significant_p_0_05"] is False
+    assert {row["task_id"] for row in metrics["per_task"]} == {"a", "b"}
+
+
 def _result(task_id, initial_passed, baseline_passed, ssr_passed, comparison, *, repair_needed=True):
     def feedback(passed):
         if passed is None:
@@ -212,3 +242,7 @@ def _result(task_id, initial_passed, baseline_passed, ssr_passed, comparison, *,
         "model_calls": 4 if repair_needed else 1,
         "runtime_seconds": 0.1,
     }
+
+
+def _write_results(path, results):
+    path.write_text("\n".join(json.dumps(result) for result in results) + "\n", encoding="utf-8")

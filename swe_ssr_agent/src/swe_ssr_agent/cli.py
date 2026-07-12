@@ -13,7 +13,7 @@ from .baselines.self_refine import SelfRefineAgent
 from .config import RunConfig, load_config, method_list
 from .dataset import load_instances
 from .evaluation.report import generate_report, load_results
-from .json_repair_pilot import load_json_repair_pilot_config, run_json_repair_pilot
+from .json_repair_pilot import aggregate_json_repair_runs, load_json_repair_pilot_config, run_json_repair_pilot
 from .models import build_model_client
 from .patching import changed_files, patch_size_lines
 from .prompts import patch_repair_messages
@@ -68,6 +68,15 @@ def main(argv: list[str] | None = None) -> None:
     json_repair_parser.add_argument("--output-dir")
     json_repair_parser.add_argument("--model-provider")
     json_repair_parser.add_argument("--model")
+    json_repair_parser.add_argument("--cache-dir", help="Override model cache directory for this run")
+    json_repair_parser.add_argument("--disable-cache", action="store_true", help="Disable model response caching")
+
+    json_repair_aggregate_parser = subparsers.add_parser(
+        "json-repair-aggregate",
+        help="Aggregate JSON repair pilot results across run directories or results.jsonl files",
+    )
+    json_repair_aggregate_parser.add_argument("runs", nargs="+", help="Run directories, results.jsonl files, or glob patterns")
+    json_repair_aggregate_parser.add_argument("--output-json", help="Optional path to write aggregate metrics")
 
     args = parser.parse_args(argv)
     if args.command == "run":
@@ -127,8 +136,19 @@ def main(argv: list[str] | None = None) -> None:
             config.model.provider = args.model_provider
         if args.model:
             config.model.model = args.model
+        if args.disable_cache:
+            config.model.cache_dir = None
+        elif args.cache_dir:
+            config.model.cache_dir = args.cache_dir
         result = run_json_repair_pilot(config)
         print(json.dumps({"output_dir": result["output_dir"], "summary": result["summary"]}, indent=2, sort_keys=True))
+    elif args.command == "json-repair-aggregate":
+        metrics = aggregate_json_repair_runs(args.runs)
+        if args.output_json:
+            output_path = Path(args.output_json)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(metrics, indent=2, sort_keys=True))
 
 
 def run_experiment(config: RunConfig, *, methods: list[str] | None = None) -> list[dict[str, Any]]:

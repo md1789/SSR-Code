@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import glob
+import math
 import os
 import random
 import re
@@ -29,7 +31,7 @@ SKIPPED = "SKIPPED"
 @dataclass
 class JSONRepairDatasetConfig:
     source: str = "embedded"
-    sample_size: int = 20
+    sample_size: int = 500
     random_seed: int = 42
     task_ids: list[str] = field(default_factory=list)
 
@@ -397,6 +399,127 @@ def compute_json_repair_metrics(results: list[dict[str, Any]]) -> dict[str, Any]
         "mean_model_calls_per_task": _mean([float(result.get("model_calls", 0)) for result in results]),
         "mean_runtime_per_task": _mean([float(result.get("runtime_seconds", 0.0)) for result in results]),
     }
+
+
+def aggregate_json_repair_runs(run_inputs: list[str | Path]) -> dict[str, Any]:
+    results_by_run: list[dict[str, Any]] = []
+    all_results: list[dict[str, Any]] = []
+    for results_path in _expand_json_repair_result_paths(run_inputs):
+        run_results = _load_jsonl(results_path)
+        run_metrics = compute_json_repair_metrics(run_results)
+        run_metrics["results_path"] = str(results_path)
+        run_metrics["run_dir"] = str(results_path.parent)
+        results_by_run.append(run_metrics)
+        for result in run_results:
+            enriched = dict(result)
+            enriched["_results_path"] = str(results_path)
+            enriched["_run_dir"] = str(results_path.parent)
+            all_results.append(enriched)
+
+    aggregate = compute_json_repair_metrics(all_results)
+    repair_results = [result for result in all_results if result.get("repair_needed")]
+    wins = aggregate["ssr_win_count"]
+    losses = aggregate["ssr_loss_count"]
+    discordant = wins + losses
+    aggregate.update(
+        {
+            "scope": JSON_REPAIR_SCOPE,
+            "run_count": len(results_by_run),
+            "results_path_count": len(results_by_run),
+            "unique_task_count": len({str(result.get("task_id")) for result in all_results}),
+            "repair_observation_count": len(repair_results),
+            "paired_delta": _paired_delta(repair_results),
+            "discordant_count": discordant,
+            "exact_binomial_pvalue_two_sided": _exact_two_sided_binomial_pvalue(wins, losses),
+            "statistically_significant_p_0_05": (
+                _exact_two_sided_binomial_pvalue(wins, losses) is not None
+                and _exact_two_sided_binomial_pvalue(wins, losses) < 0.05
+            ),
+            "runs": results_by_run,
+            "per_task": _aggregate_json_repair_by_task(all_results),
+        }
+    )
+    return aggregate
+
+
+def _expand_json_repair_result_paths(run_inputs: list[str | Path]) -> list[Path]:
+    paths: list[Path] = []
+    for item in run_inputs:
+        text = str(item)
+        matches = [Path(match) for match in sorted(glob.glob(text))] if any(ch in text for ch in "*?[]") else [Path(text)]
+        for match in matches:
+            path = match / "results.jsonl" if match.is_dir() else match
+            if path.name == "summary.json":
+                path = path.with_name("results.jsonl")
+            if not path.exists():
+                raise FileNotFoundError(f"JSON repair results file not found: {path}")
+            paths.append(path)
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        resolved = str(path.resolve())
+        if resolved not in seen:
+            unique.append(path)
+            seen.add(resolved)
+    return unique
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line_number, line in enumerate(fh, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                value = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON on {path}:{line_number}: {exc}") from exc
+            if not isinstance(value, dict):
+                raise ValueError(f"Expected JSON object on {path}:{line_number}")
+            results.append(value)
+    return results
+
+
+def _paired_delta(repair_results: list[dict[str, Any]]) -> float | None:
+    if not repair_results:
+        return None
+    baseline_passes = sum(1 for result in repair_results if result["baseline_repair"].get("passed"))
+    ssr_passes = sum(1 for result in repair_results if result["ssr_repair"].get("passed"))
+    return (ssr_passes - baseline_passes) / len(repair_results)
+
+
+def _exact_two_sided_binomial_pvalue(wins: int, losses: int) -> float | None:
+    trials = wins + losses
+    if trials == 0:
+        return None
+    observed = min(wins, losses)
+    lower_tail = sum(math.comb(trials, k) for k in range(observed + 1)) / (2**trials)
+    return min(1.0, 2.0 * lower_tail)
+
+
+def _aggregate_json_repair_by_task(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for result in results:
+        grouped.setdefault(str(result.get("task_id")), []).append(result)
+    rows: list[dict[str, Any]] = []
+    for task_id, task_results in sorted(grouped.items()):
+        repair_results = [result for result in task_results if result.get("repair_needed")]
+        rows.append(
+            {
+                "task_id": task_id,
+                "observation_count": len(task_results),
+                "repair_needed_count": len(repair_results),
+                "initial_pass_count": sum(1 for result in task_results if result["initial"].get("passed")),
+                "baseline_pass_count": sum(1 for result in repair_results if result["baseline_repair"].get("passed")),
+                "ssr_pass_count": sum(1 for result in repair_results if result["ssr_repair"].get("passed")),
+                "ssr_win_count": sum(1 for result in repair_results if result.get("comparison") == "ssr_win"),
+                "ssr_loss_count": sum(1 for result in repair_results if result.get("comparison") == "ssr_loss"),
+                "tie_passed_count": sum(1 for result in repair_results if result.get("comparison") == "tie_passed"),
+                "tie_failed_count": sum(1 for result in repair_results if result.get("comparison") == "tie_failed"),
+            }
+        )
+    return rows
 
 
 def mock_json_repair_response(prompt: str, stage: str) -> str:
@@ -948,7 +1071,575 @@ def _rule(
     return data
 
 
-EMBEDDED_JSON_REPAIR_TASKS: list[dict[str, Any]] = [
+def _generated_mock(index: int, initial: dict[str, Any], valid: dict[str, Any]) -> dict[str, Any]:
+    mock = {"initial": initial, "valid": valid}
+    if index % 5 == 0:
+        mock["baseline"] = initial
+        mock["ssr_repair"] = valid
+    return mock
+
+
+def _generated_json_repair_tasks() -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    for index in range(1, 31):
+        tasks.append(_generated_api_gateway_task(index))
+        tasks.append(_generated_data_retention_task(index))
+        tasks.append(_generated_alert_routing_task(index))
+        tasks.append(_generated_batch_schedule_task(index))
+        tasks.append(_generated_feature_flag_task(index))
+        tasks.append(_generated_bucket_policy_task(index))
+        tasks.append(_generated_ci_pipeline_task(index))
+        tasks.append(_generated_iam_role_task(index))
+        tasks.append(_generated_webhook_delivery_task(index))
+        tasks.append(_generated_ml_inference_task(index))
+        tasks.append(_generated_password_policy_task(index))
+        tasks.append(_generated_log_redaction_task(index))
+        tasks.append(_generated_cache_config_task(index))
+        tasks.append(_generated_payment_risk_task(index))
+        tasks.append(_generated_k8s_deployment_task(index))
+        tasks.append(_generated_incident_policy_task(index))
+    return tasks
+
+
+def _generated_api_gateway_task(index: int) -> dict[str, Any]:
+    service = f"checkout-{index:02d}"
+    return {
+        "task_id": f"json-api-gateway-{index:02d}",
+        "visible_requirements": [
+            f"Configure the production API gateway for {service}.",
+            "Include service, environment, rate_limit_per_minute, burst, auth_required, allowed_methods, and retry_policy.",
+        ],
+        "hidden_constraints": [
+            "Production POST endpoints must require authentication.",
+            "Burst must not exceed twice the per-minute rate limit.",
+            "Retry max_attempts must be 3 or fewer.",
+        ],
+        "schema": _fields(
+            service=_field("string", pattern=r"[a-z0-9-]+"),
+            environment=_field("string", enum=["dev", "staging", "prod"]),
+            rate_limit_per_minute=_field("integer", min=10, max=10000),
+            burst=_field("integer", min=1, max=20000),
+            auth_required=_field("boolean"),
+            allowed_methods=_field("array", min_items=1),
+            retry_policy=_field("object"),
+        ),
+        "validation_rules": [
+            _rule("prod.post.auth", "auth_required", "equals", True, message="Production POST endpoints must require authentication.", repair_hint="Set auth_required to true.", when={"field": "environment", "equals": "prod"}),
+            _rule("burst.ratio", "burst", "lte_field_times", None, message="Burst must be at most 2x rate_limit_per_minute.", repair_hint="Lower burst or raise the rate limit.", other_field="rate_limit_per_minute", multiplier=2),
+            _rule("retry.max", "retry_policy.max_attempts", "lte", 3, message="retry_policy.max_attempts must be 3 or fewer.", repair_hint="Set retry_policy.max_attempts to 3 or less."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"service": service, "environment": "prod", "rate_limit_per_minute": 100 + index, "burst": 500 + index, "auth_required": False, "allowed_methods": ["GET", "POST"], "retry_policy": {"max_attempts": 5}},
+            {"service": service, "environment": "prod", "rate_limit_per_minute": 200 + index, "burst": 300 + index, "auth_required": True, "allowed_methods": ["GET", "POST"], "retry_policy": {"max_attempts": 3}},
+        ),
+    }
+
+
+def _generated_data_retention_task(index: int) -> dict[str, Any]:
+    region = "EU" if index % 2 else "US"
+    return {
+        "task_id": f"json-data-retention-{index:02d}",
+        "visible_requirements": [
+            f"Configure retention for customer analytics dataset {index:02d}.",
+            "Include dataset, region, retention_days, delete_after_export, encrypted, and allowed_purposes.",
+        ],
+        "hidden_constraints": [
+            "EU customer analytics retention must be 365 days or less.",
+            "Customer analytics exports must be deleted after export.",
+            "Customer analytics datasets must be encrypted.",
+        ],
+        "schema": _fields(
+            dataset=_field("string", pattern=r"[a-z0-9-]+"),
+            region=_field("string", enum=["US", "EU"]),
+            retention_days=_field("integer", min=1, max=3650),
+            delete_after_export=_field("boolean"),
+            encrypted=_field("boolean"),
+            allowed_purposes=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("eu.retention", "retention_days", "lte", 365, message="EU customer analytics retention must be 365 days or less.", repair_hint="Set retention_days to 365 or fewer.", when={"field": "region", "equals": "EU"}),
+            _rule("export.delete", "delete_after_export", "equals", True, message="Customer analytics exports must be deleted after export.", repair_hint="Set delete_after_export to true."),
+            _rule("dataset.encrypted", "encrypted", "equals", True, message="Customer analytics datasets must be encrypted.", repair_hint="Set encrypted to true."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"dataset": f"analytics-{index:02d}", "region": region, "retention_days": 720, "delete_after_export": False, "encrypted": False, "allowed_purposes": ["marketing"]},
+            {"dataset": f"analytics-{index:02d}", "region": region, "retention_days": 180 if region == "EU" else 540, "delete_after_export": True, "encrypted": True, "allowed_purposes": ["analytics"]},
+        ),
+    }
+
+
+def _generated_alert_routing_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-alert-routing-{index:02d}",
+        "visible_requirements": [
+            f"Configure production alert routing policy {index:02d}.",
+            "Include service_tier, severity, channels, dedupe_minutes, escalation_minutes, and owners.",
+        ],
+        "hidden_constraints": [
+            "Critical alerts must route to pagerduty.",
+            "Critical alert dedupe must be 10 minutes or less.",
+            "Critical alerts must escalate within 15 minutes.",
+        ],
+        "schema": _fields(
+            service_tier=_field("string", enum=["standard", "critical"]),
+            severity=_field("string", enum=["sev1", "sev2", "sev3"]),
+            channels=_field("array", min_items=1),
+            dedupe_minutes=_field("integer", min=1, max=120),
+            escalation_minutes=_field("integer", min=1, max=240),
+            owners=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("critical.pagerduty", "channels", "includes", "pagerduty", message="Critical alerts must route to pagerduty.", repair_hint="Add pagerduty to channels.", when={"field": "service_tier", "equals": "critical"}),
+            _rule("critical.dedupe", "dedupe_minutes", "lte", 10, message="Critical alert dedupe must be 10 minutes or less.", repair_hint="Set dedupe_minutes to 10 or fewer.", when={"field": "service_tier", "equals": "critical"}),
+            _rule("critical.escalation", "escalation_minutes", "lte", 15, message="Critical alerts must escalate within 15 minutes.", repair_hint="Set escalation_minutes to 15 or fewer.", when={"field": "severity", "equals": "sev1"}),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"service_tier": "critical", "severity": "sev1", "channels": ["slack"], "dedupe_minutes": 30, "escalation_minutes": 45, "owners": [f"team-{index:02d}"]},
+            {"service_tier": "critical", "severity": "sev1", "channels": ["slack", "pagerduty"], "dedupe_minutes": 5, "escalation_minutes": 10, "owners": [f"team-{index:02d}"]},
+        ),
+    }
+
+
+def _generated_batch_schedule_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-batch-schedule-{index:02d}",
+        "visible_requirements": [
+            f"Configure regulated nightly batch job {index:02d}.",
+            "Include job_name, schedule_utc_hour, max_runtime_minutes, retries, backfill_enabled, and notification_channels.",
+        ],
+        "hidden_constraints": [
+            "Regulated jobs must run between 1 and 5 UTC.",
+            "Regulated jobs must finish within 120 minutes.",
+            "Regulated jobs must notify compliance.",
+        ],
+        "schema": _fields(
+            job_name=_field("string", pattern=r"[a-z0-9-]+"),
+            workload_class=_field("string", enum=["standard", "regulated"]),
+            schedule_utc_hour=_field("integer", min=0, max=23),
+            max_runtime_minutes=_field("integer", min=1, max=1440),
+            retries=_field("integer", min=0, max=10),
+            backfill_enabled=_field("boolean"),
+            notification_channels=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("regulated.window.start", "schedule_utc_hour", "gte", 1, message="Regulated jobs must not start before 1 UTC.", repair_hint="Set schedule_utc_hour to 1 or later.", when={"field": "workload_class", "equals": "regulated"}),
+            _rule("regulated.window.end", "schedule_utc_hour", "lte", 5, message="Regulated jobs must start by 5 UTC.", repair_hint="Set schedule_utc_hour to 5 or earlier.", when={"field": "workload_class", "equals": "regulated"}),
+            _rule("regulated.runtime", "max_runtime_minutes", "lte", 120, message="Regulated jobs must finish within 120 minutes.", repair_hint="Set max_runtime_minutes to 120 or less."),
+            _rule("regulated.notify", "notification_channels", "includes", "compliance", message="Regulated jobs must notify compliance.", repair_hint="Add compliance to notification_channels."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"job_name": f"ledger-sync-{index:02d}", "workload_class": "regulated", "schedule_utc_hour": 22, "max_runtime_minutes": 240, "retries": 5, "backfill_enabled": True, "notification_channels": ["slack"]},
+            {"job_name": f"ledger-sync-{index:02d}", "workload_class": "regulated", "schedule_utc_hour": 2 + (index % 3), "max_runtime_minutes": 90, "retries": 3, "backfill_enabled": False, "notification_channels": ["slack", "compliance"]},
+        ),
+    }
+
+
+def _generated_feature_flag_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-feature-flag-{index:02d}",
+        "visible_requirements": [
+            f"Configure production feature flag rollout {index:02d}.",
+            "Include flag_key, environment, enabled, rollout_percentage, kill_switch, and allowed_segments.",
+        ],
+        "hidden_constraints": [
+            "Production rollouts above 25 percent require a kill switch.",
+            "Production rollouts must include internal segment.",
+            "Rollout percentage must be 50 or less.",
+        ],
+        "schema": _fields(
+            flag_key=_field("string", pattern=r"[a-z0-9-]+"),
+            environment=_field("string", enum=["dev", "prod"]),
+            enabled=_field("boolean"),
+            rollout_percentage=_field("integer", min=0, max=100),
+            kill_switch=_field("boolean"),
+            allowed_segments=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("prod.kill.switch", "kill_switch", "equals", True, message="Production rollouts above 25 percent require a kill switch.", repair_hint="Set kill_switch to true.", when={"field": "environment", "equals": "prod"}),
+            _rule("prod.segment", "allowed_segments", "includes", "internal", message="Production rollouts must include internal segment.", repair_hint="Add internal to allowed_segments.", when={"field": "environment", "equals": "prod"}),
+            _rule("rollout.max", "rollout_percentage", "lte", 50, message="Rollout percentage must be 50 or less.", repair_hint="Set rollout_percentage to 50 or less."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"flag_key": f"checkout-flow-{index:02d}", "environment": "prod", "enabled": True, "rollout_percentage": 75, "kill_switch": False, "allowed_segments": ["beta"]},
+            {"flag_key": f"checkout-flow-{index:02d}", "environment": "prod", "enabled": True, "rollout_percentage": 25 + (index % 10), "kill_switch": True, "allowed_segments": ["internal", "beta"]},
+        ),
+    }
+
+
+def _generated_bucket_policy_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-bucket-policy-{index:02d}",
+        "visible_requirements": [
+            f"Configure private storage bucket policy {index:02d}.",
+            "Include bucket_name, data_classification, public_access, encryption, versioning, lifecycle_days, and allowed_principals.",
+        ],
+        "hidden_constraints": [
+            "Restricted buckets must not allow public access.",
+            "Restricted buckets require kms encryption.",
+            "Restricted buckets must retain versions for 30 days or less.",
+        ],
+        "schema": _fields(
+            bucket_name=_field("string", pattern=r"[a-z0-9-]+"),
+            data_classification=_field("string", enum=["public", "internal", "restricted"]),
+            public_access=_field("boolean"),
+            encryption=_field("string", enum=["none", "aes256", "kms"]),
+            versioning=_field("boolean"),
+            lifecycle_days=_field("integer", min=1, max=3650),
+            allowed_principals=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("restricted.no.public", "public_access", "equals", False, message="Restricted buckets must not allow public access.", repair_hint="Set public_access to false.", when={"field": "data_classification", "equals": "restricted"}),
+            _rule("restricted.kms", "encryption", "equals", "kms", message="Restricted buckets require kms encryption.", repair_hint="Set encryption to kms.", when={"field": "data_classification", "equals": "restricted"}),
+            _rule("restricted.lifecycle", "lifecycle_days", "lte", 30, message="Restricted buckets must retain versions for 30 days or less.", repair_hint="Set lifecycle_days to 30 or fewer."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"bucket_name": f"customer-archive-{index:02d}", "data_classification": "restricted", "public_access": True, "encryption": "aes256", "versioning": True, "lifecycle_days": 365, "allowed_principals": ["*"]},
+            {"bucket_name": f"customer-archive-{index:02d}", "data_classification": "restricted", "public_access": False, "encryption": "kms", "versioning": True, "lifecycle_days": 30, "allowed_principals": [f"analytics-role-{index:02d}"]},
+        ),
+    }
+
+
+def _generated_ci_pipeline_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-ci-pipeline-{index:02d}",
+        "visible_requirements": [
+            f"Configure release CI pipeline {index:02d}.",
+            "Include pipeline_name, branch, required_checks, deploy_environment, manual_approval, timeout_minutes, and secrets_scopes.",
+        ],
+        "hidden_constraints": [
+            "Main branch production deploys require security_scan and unit_tests.",
+            "Production deploys require manual approval.",
+            "Pipeline timeout must be 60 minutes or less.",
+        ],
+        "schema": _fields(
+            pipeline_name=_field("string", pattern=r"[a-z0-9-]+"),
+            branch=_field("string"),
+            required_checks=_field("array", min_items=1),
+            deploy_environment=_field("string", enum=["dev", "staging", "prod"]),
+            manual_approval=_field("boolean"),
+            timeout_minutes=_field("integer", min=1, max=240),
+            secrets_scopes=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("checks.required", "required_checks", "includes_all", ["unit_tests", "security_scan"], message="Main branch production deploys require unit_tests and security_scan.", repair_hint="Add unit_tests and security_scan to required_checks.", when={"field": "branch", "equals": "main"}),
+            _rule("prod.approval", "manual_approval", "equals", True, message="Production deploys require manual approval.", repair_hint="Set manual_approval to true.", when={"field": "deploy_environment", "equals": "prod"}),
+            _rule("timeout.max", "timeout_minutes", "lte", 60, message="Pipeline timeout must be 60 minutes or less.", repair_hint="Set timeout_minutes to 60 or fewer."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"pipeline_name": f"release-{index:02d}", "branch": "main", "required_checks": ["lint"], "deploy_environment": "prod", "manual_approval": False, "timeout_minutes": 120, "secrets_scopes": ["deploy"]},
+            {"pipeline_name": f"release-{index:02d}", "branch": "main", "required_checks": ["lint", "unit_tests", "security_scan"], "deploy_environment": "prod", "manual_approval": True, "timeout_minutes": 45, "secrets_scopes": ["deploy"]},
+        ),
+    }
+
+
+def _generated_iam_role_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-iam-role-{index:02d}",
+        "visible_requirements": [
+            f"Configure production IAM role {index:02d}.",
+            "Include role_name, environment, permissions, resource_scope, session_duration_minutes, mfa_condition, and external_id_required.",
+        ],
+        "hidden_constraints": [
+            "Production roles must not use wildcard permissions.",
+            "Production roles must not use wildcard resource scope.",
+            "Production role sessions must be 60 minutes or less and require MFA.",
+        ],
+        "schema": _fields(
+            role_name=_field("string", pattern=r"[a-z0-9-]+"),
+            environment=_field("string", enum=["dev", "prod"]),
+            permissions=_field("array", min_items=1),
+            resource_scope=_field("array", min_items=1),
+            session_duration_minutes=_field("integer", min=15, max=720),
+            mfa_condition=_field("boolean"),
+            external_id_required=_field("boolean"),
+        ),
+        "validation_rules": [
+            _rule("permissions.no.star", "permissions", "excludes", "*", message="Production roles must not use wildcard permissions.", repair_hint="Replace '*' with specific permissions.", when={"field": "environment", "equals": "prod"}),
+            _rule("scope.no.star", "resource_scope", "excludes", "*", message="Production roles must not use wildcard resource scope.", repair_hint="Use specific resource identifiers.", when={"field": "environment", "equals": "prod"}),
+            _rule("session.max", "session_duration_minutes", "lte", 60, message="Production role sessions must be 60 minutes or less.", repair_hint="Set session_duration_minutes to 60 or fewer."),
+            _rule("mfa.required", "mfa_condition", "equals", True, message="Production roles must require MFA.", repair_hint="Set mfa_condition to true.", when={"field": "environment", "equals": "prod"}),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"role_name": f"prod-operator-{index:02d}", "environment": "prod", "permissions": ["*"], "resource_scope": ["*"], "session_duration_minutes": 240, "mfa_condition": False, "external_id_required": False},
+            {"role_name": f"prod-operator-{index:02d}", "environment": "prod", "permissions": [f"service-{index:02d}:write"], "resource_scope": [f"service-{index:02d}/prod"], "session_duration_minutes": 60, "mfa_condition": True, "external_id_required": True},
+        ),
+    }
+
+
+def _generated_webhook_delivery_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-webhook-delivery-{index:02d}",
+        "visible_requirements": [
+            f"Configure customer billing webhook delivery {index:02d}.",
+            "Include endpoint_url, event_type, signing_secret_ref, timeout_seconds, retry_policy, and delivery_mode.",
+        ],
+        "hidden_constraints": [
+            "Customer billing webhooks must use HTTPS endpoints.",
+            "Customer billing webhooks must use a signing secret.",
+            "Webhook timeout must be 10 seconds or less.",
+        ],
+        "schema": _fields(
+            endpoint_url=_field("string"),
+            event_type=_field("string", enum=["invoice.created", "payment.failed", "account.updated"]),
+            signing_secret_ref=_field("string"),
+            timeout_seconds=_field("integer", min=1, max=60),
+            retry_policy=_field("object"),
+            delivery_mode=_field("string", enum=["sync", "async"]),
+        ),
+        "validation_rules": [
+            _rule("endpoint.https", "endpoint_url", "matches_regex", r"https://.+", message="Customer billing webhooks must use HTTPS endpoints.", repair_hint="Use an endpoint_url beginning with https://."),
+            _rule("secret.ref", "signing_secret_ref", "starts_with", "secret/", message="Customer billing webhooks must use a signing secret.", repair_hint="Set signing_secret_ref to a secret/... reference."),
+            _rule("timeout.max", "timeout_seconds", "lte", 10, message="Webhook timeout must be 10 seconds or less.", repair_hint="Set timeout_seconds to 10 or less."),
+            _rule("retry.max", "retry_policy.max_attempts", "lte", 5, message="Webhook retry max_attempts must be 5 or fewer.", repair_hint="Set retry_policy.max_attempts to 5 or less."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"endpoint_url": f"http://hooks.example.com/customer-{index:02d}", "event_type": "invoice.created", "signing_secret_ref": "plain-text-secret", "timeout_seconds": 30, "retry_policy": {"max_attempts": 9}, "delivery_mode": "async"},
+            {"endpoint_url": f"https://hooks.example.com/customer-{index:02d}", "event_type": "invoice.created", "signing_secret_ref": f"secret/webhook-{index:02d}", "timeout_seconds": 8, "retry_policy": {"max_attempts": 5}, "delivery_mode": "async"},
+        ),
+    }
+
+
+def _generated_ml_inference_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-ml-inference-{index:02d}",
+        "visible_requirements": [
+            f"Configure public ML inference endpoint {index:02d}.",
+            "Include model_name, exposure, max_batch_size, latency_budget_ms, autoscaling, and safety_filters.",
+        ],
+        "hidden_constraints": [
+            "Public ML endpoints must enable safety filters.",
+            "Public endpoint batch size must not exceed 64.",
+            "Latency budget must be at most 500 ms.",
+        ],
+        "schema": _fields(
+            model_name=_field("string", pattern=r"[a-z0-9-]+"),
+            exposure=_field("string", enum=["internal", "public"]),
+            max_batch_size=_field("integer", min=1, max=1024),
+            latency_budget_ms=_field("integer", min=1, max=5000),
+            autoscaling=_field("boolean"),
+            safety_filters=_field("boolean"),
+        ),
+        "validation_rules": [
+            _rule("public.safety", "safety_filters", "equals", True, message="Public ML endpoints must enable safety filters.", repair_hint="Set safety_filters to true.", when={"field": "exposure", "equals": "public"}),
+            _rule("public.batch", "max_batch_size", "lte", 64, message="Public ML endpoint max_batch_size must be 64 or less.", repair_hint="Set max_batch_size to 64 or less.", when={"field": "exposure", "equals": "public"}),
+            _rule("latency.max", "latency_budget_ms", "lte", 500, message="Latency budget must be 500 ms or less.", repair_hint="Set latency_budget_ms to 500 or less."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"model_name": f"ranker-{index:02d}", "exposure": "public", "max_batch_size": 128, "latency_budget_ms": 900, "autoscaling": True, "safety_filters": False},
+            {"model_name": f"ranker-{index:02d}", "exposure": "public", "max_batch_size": 32 + (index % 16), "latency_budget_ms": 350, "autoscaling": True, "safety_filters": True},
+        ),
+    }
+
+
+def _generated_password_policy_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-password-policy-{index:02d}",
+        "visible_requirements": [
+            f"Configure admin password policy {index:02d}.",
+            "Include audience, min_length, require_symbols, require_numbers, max_age_days, and lockout_attempts.",
+        ],
+        "hidden_constraints": [
+            "Admin passwords must be at least 14 characters.",
+            "Admin passwords must require symbols.",
+            "Admin lockout attempts must be 5 or fewer.",
+        ],
+        "schema": _fields(
+            audience=_field("string", enum=["user", "admin"]),
+            min_length=_field("integer", min=8, max=128),
+            require_symbols=_field("boolean"),
+            require_numbers=_field("boolean"),
+            max_age_days=_field("integer", min=1, max=365),
+            lockout_attempts=_field("integer", min=1, max=20),
+        ),
+        "validation_rules": [
+            _rule("admin.length", "min_length", "gte", 14, message="Admin passwords must be at least 14 characters.", repair_hint="Set min_length to 14 or more.", when={"field": "audience", "equals": "admin"}),
+            _rule("admin.symbols", "require_symbols", "equals", True, message="Admin passwords must require symbols.", repair_hint="Set require_symbols to true.", when={"field": "audience", "equals": "admin"}),
+            _rule("admin.lockout", "lockout_attempts", "lte", 5, message="Admin lockout_attempts must be 5 or fewer.", repair_hint="Set lockout_attempts to 5 or fewer.", when={"field": "audience", "equals": "admin"}),
+            _rule("age.max", "max_age_days", "lte", 90, message="Password max_age_days must be 90 or fewer.", repair_hint="Set max_age_days to 90 or fewer."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"audience": "admin", "min_length": 10, "require_symbols": False, "require_numbers": True, "max_age_days": 180, "lockout_attempts": 10},
+            {"audience": "admin", "min_length": 14 + (index % 8), "require_symbols": True, "require_numbers": True, "max_age_days": 90, "lockout_attempts": 5},
+        ),
+    }
+
+
+def _generated_log_redaction_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-log-redaction-{index:02d}",
+        "visible_requirements": [
+            f"Configure sensitive log redaction policy {index:02d}.",
+            "Include sensitivity, streams, redact_fields, sample_rate, retention_days, and access_roles.",
+        ],
+        "hidden_constraints": [
+            "Sensitive logs must redact email, ssn, and token.",
+            "Sample rate must be between 0 and 1.",
+            "Sensitive log retention must be 30 days or less.",
+        ],
+        "schema": _fields(
+            sensitivity=_field("string", enum=["normal", "sensitive"]),
+            streams=_field("array", min_items=1),
+            redact_fields=_field("array", min_items=1),
+            sample_rate=_field("number", min=0, max=1),
+            retention_days=_field("integer", min=1, max=365),
+            access_roles=_field("array", min_items=1),
+        ),
+        "validation_rules": [
+            _rule("sensitive.redact", "redact_fields", "includes_all", ["email", "ssn", "token"], message="Sensitive logs must redact email, ssn, and token.", repair_hint="Add email, ssn, and token to redact_fields.", when={"field": "sensitivity", "equals": "sensitive"}),
+            _rule("sensitive.retention", "retention_days", "lte", 30, message="Sensitive log retention must be 30 days or less.", repair_hint="Set retention_days to 30 or less.", when={"field": "sensitivity", "equals": "sensitive"}),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"sensitivity": "sensitive", "streams": [f"app-{index:02d}"], "redact_fields": ["password"], "sample_rate": 1, "retention_days": 90, "access_roles": ["developer"]},
+            {"sensitivity": "sensitive", "streams": [f"app-{index:02d}"], "redact_fields": ["email", "ssn", "token", "password"], "sample_rate": 0.5, "retention_days": 14, "access_roles": ["security"]},
+        ),
+    }
+
+
+def _generated_cache_config_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-cache-config-{index:02d}",
+        "visible_requirements": [
+            f"Configure authentication cache {index:02d}.",
+            "Include data_type, backend, ttl_seconds, max_entries, eviction_policy, and consistency.",
+        ],
+        "hidden_constraints": [
+            "Authentication decision caches require strong consistency.",
+            "Authentication cache TTL must be 300 seconds or less.",
+            "Eviction policy must be lru or lfu.",
+        ],
+        "schema": _fields(
+            data_type=_field("string", enum=["auth", "price", "content"]),
+            backend=_field("string", enum=["redis", "memcached"]),
+            ttl_seconds=_field("integer", min=1, max=86400),
+            max_entries=_field("integer", min=1, max=10000000),
+            eviction_policy=_field("string", enum=["lru", "lfu", "fifo"]),
+            consistency=_field("string", enum=["eventual", "strong"]),
+        ),
+        "validation_rules": [
+            _rule("auth.consistency", "consistency", "equals", "strong", message="Authentication caches require strong consistency.", repair_hint="Set consistency to strong.", when={"field": "data_type", "equals": "auth"}),
+            _rule("auth.ttl", "ttl_seconds", "lte", 300, message="Authentication cache TTL must be 300 seconds or less.", repair_hint="Set ttl_seconds to 300 or less.", when={"field": "data_type", "equals": "auth"}),
+            _rule("eviction.no_fifo", "eviction_policy", "not_equals", "fifo", message="Eviction policy must be lru or lfu.", repair_hint="Use lru or lfu."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"data_type": "auth", "backend": "redis", "ttl_seconds": 3600, "max_entries": 100000 + index, "eviction_policy": "fifo", "consistency": "eventual"},
+            {"data_type": "auth", "backend": "redis", "ttl_seconds": 120 + (index % 60), "max_entries": 100000 + index, "eviction_policy": "lru", "consistency": "strong"},
+        ),
+    }
+
+
+def _generated_payment_risk_task(index: int) -> dict[str, Any]:
+    max_amount = 10000 + index
+    return {
+        "task_id": f"json-payment-risk-{index:02d}",
+        "visible_requirements": [
+            f"Configure USD card payment risk rule {index:02d}.",
+            "Include currency, max_transaction_amount, review_threshold, blocked_countries, and velocity_limit_per_hour.",
+        ],
+        "hidden_constraints": [
+            "Review threshold must be lower than max transaction amount.",
+            "Blocked countries must include KP and IR.",
+            "Velocity limit must be 20 or less.",
+        ],
+        "schema": _fields(
+            currency=_field("string", enum=["USD", "EUR", "GBP"]),
+            max_transaction_amount=_field("integer", min=1, max=100000),
+            review_threshold=_field("integer", min=1, max=100000),
+            blocked_countries=_field("array"),
+            velocity_limit_per_hour=_field("integer", min=1, max=1000),
+        ),
+        "validation_rules": [
+            _rule("review.below.max", "review_threshold", "lt_field", None, message="review_threshold must be lower than max_transaction_amount.", repair_hint="Set review_threshold below max_transaction_amount.", other_field="max_transaction_amount"),
+            _rule("blocked.sanctions", "blocked_countries", "includes_all", ["KP", "IR"], message="Blocked countries must include KP and IR.", repair_hint="Add KP and IR to blocked_countries."),
+            _rule("velocity.max", "velocity_limit_per_hour", "lte", 20, message="velocity_limit_per_hour must be 20 or less.", repair_hint="Set velocity_limit_per_hour to 20 or less."),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"currency": "USD", "max_transaction_amount": max_amount, "review_threshold": max_amount, "blocked_countries": ["RU"], "velocity_limit_per_hour": 100},
+            {"currency": "USD", "max_transaction_amount": max_amount, "review_threshold": max_amount - 1000, "blocked_countries": ["KP", "IR"], "velocity_limit_per_hour": 20},
+        ),
+    }
+
+
+def _generated_k8s_deployment_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-k8s-deployment-{index:02d}",
+        "visible_requirements": [
+            f"Configure production Kubernetes deployment {index:02d}.",
+            "Include app, environment, replicas, image, resources, probes, and namespace.",
+        ],
+        "hidden_constraints": [
+            "Production deployments require at least 3 replicas.",
+            "Production images must not use the latest tag.",
+            "Production deployments require readiness and liveness probes.",
+        ],
+        "schema": _fields(
+            app=_field("string", pattern=r"[a-z0-9-]+"),
+            environment=_field("string", enum=["dev", "prod"]),
+            replicas=_field("integer", min=1, max=100),
+            image=_field("string"),
+            resources=_field("object"),
+            probes=_field("array"),
+            namespace=_field("string"),
+        ),
+        "validation_rules": [
+            _rule("prod.replicas", "replicas", "gte", 3, message="Production deployments require at least 3 replicas.", repair_hint="Set replicas to 3 or more.", when={"field": "environment", "equals": "prod"}),
+            _rule("image.no.latest", "image", "not_ends_with", ":latest", message="Production images must not use the latest tag.", repair_hint="Use an immutable version tag instead of :latest.", when={"field": "environment", "equals": "prod"}),
+            _rule("probes.required", "probes", "includes_all", ["readiness", "liveness"], message="Production deployments require readiness and liveness probes.", repair_hint="Add readiness and liveness to probes.", when={"field": "environment", "equals": "prod"}),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"app": f"checkout-{index:02d}", "environment": "prod", "replicas": 1, "image": f"checkout-{index:02d}:latest", "resources": {"cpu": "500m"}, "probes": ["readiness"], "namespace": "prod"},
+            {"app": f"checkout-{index:02d}", "environment": "prod", "replicas": 3 + (index % 3), "image": f"checkout-{index:02d}:1.4.{index}", "resources": {"cpu": "500m"}, "probes": ["readiness", "liveness"], "namespace": "prod"},
+        ),
+    }
+
+
+def _generated_incident_policy_task(index: int) -> dict[str, Any]:
+    return {
+        "task_id": f"json-incident-policy-{index:02d}",
+        "visible_requirements": [
+            f"Configure customer-facing incident policy {index:02d}.",
+            "Include audience, severity_levels, response_sla_minutes, comms_channels, and postmortem_required.",
+        ],
+        "hidden_constraints": [
+            "SEV1 response SLA must be 15 minutes or less.",
+            "Customer-facing incidents must include statuspage communications.",
+            "SEV1 incidents require postmortems.",
+        ],
+        "schema": _fields(
+            audience=_field("string", enum=["internal", "customer"]),
+            severity_levels=_field("array", min_items=1),
+            response_sla_minutes=_field("object"),
+            comms_channels=_field("array", min_items=1),
+            postmortem_required=_field("boolean"),
+        ),
+        "validation_rules": [
+            _rule("sev1.sla", "response_sla_minutes.sev1", "lte", 15, message="SEV1 response SLA must be 15 minutes or less.", repair_hint="Set response_sla_minutes.sev1 to 15 or less."),
+            _rule("customer.statuspage", "comms_channels", "includes", "statuspage", message="Customer-facing incidents must include statuspage communications.", repair_hint="Add statuspage to comms_channels.", when={"field": "audience", "equals": "customer"}),
+            _rule("sev1.postmortem", "postmortem_required", "equals", True, message="SEV1 incidents require postmortems.", repair_hint="Set postmortem_required to true.", when={"field": "severity_levels", "contains": "sev1"}),
+        ],
+        "mock": _generated_mock(
+            index,
+            {"audience": "customer", "severity_levels": ["sev1", "sev2"], "response_sla_minutes": {"sev1": 30}, "comms_channels": ["slack"], "postmortem_required": False},
+            {"audience": "customer", "severity_levels": ["sev1", "sev2"], "response_sla_minutes": {"sev1": 10}, "comms_channels": ["slack", "statuspage"], "postmortem_required": True},
+        ),
+    }
+
+
+BASE_EMBEDDED_JSON_REPAIR_TASKS: list[dict[str, Any]] = [
     {
         "task_id": "json-api-gateway",
         "visible_requirements": [
@@ -1548,3 +2239,5 @@ EMBEDDED_JSON_REPAIR_TASKS: list[dict[str, Any]] = [
         },
     },
 ]
+
+EMBEDDED_JSON_REPAIR_TASKS: list[dict[str, Any]] = BASE_EMBEDDED_JSON_REPAIR_TASKS + _generated_json_repair_tasks()
